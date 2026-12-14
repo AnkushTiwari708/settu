@@ -1,0 +1,6 @@
+{
+  "name": "Settu — Direct Farm-to-Buyer Marketplace",
+  "description": "Multi-role direct agritech marketplace connecting Indore farmers, verified buyers, field quality agents, drivers, and operations admins.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
