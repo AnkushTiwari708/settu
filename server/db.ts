@@ -6,7 +6,10 @@ import { DEFAULT_PLATFORM_CONFIG, computeOrderPricing, evaluateDemoAiGrading } f
 import { hashPassword } from './security.ts';
 
 export function openDatabase(dbPathArg?: string): DatabaseSync {
-  const dbPath = dbPathArg ?? process.env.SETTU_DB_PATH ?? path.resolve('data', 'settu.db');
+  const defaultDbPath = process.env.VERCEL
+    ? path.join('/tmp', 'settu.db')
+    : path.resolve('data', 'settu.db');
+  const dbPath = dbPathArg ?? process.env.SETTU_DB_PATH ?? defaultDbPath;
   if (dbPath !== ':memory:') {
     fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
   }

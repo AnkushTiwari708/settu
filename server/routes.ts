@@ -94,7 +94,8 @@ function isSafePhotoPath(url: string): boolean {
 
 export function createApiApp(options?: { dbPath?: string; uploadsDir?: string }) {
   const db: DatabaseSync = openDatabase(options?.dbPath);
-  const uploadsDir = path.resolve(options?.uploadsDir ?? process.env.SETTU_UPLOADS_DIR ?? 'uploads');
+  const defaultUploadsDir = process.env.VERCEL ? path.join('/tmp', 'settu-uploads') : 'uploads';
+  const uploadsDir = path.resolve(options?.uploadsDir ?? process.env.SETTU_UPLOADS_DIR ?? defaultUploadsDir);
   fs.mkdirSync(uploadsDir, { recursive: true });
 
   const app = express();
