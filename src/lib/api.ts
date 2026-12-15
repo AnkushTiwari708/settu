@@ -81,11 +81,29 @@ export interface DemoAccountSummary {
   preferredLang: 'hi' | 'en';
 }
 
+export interface BootstrapPayload {
+  authenticated: boolean;
+  sessionExpired: boolean;
+  user: PublicUser | null;
+  crops: CropCatalogItem[];
+  checklists: GradingChecklist[];
+  config: PlatformConfig;
+  demoAccounts: DemoAccountSummary[];
+  listings: Listing[];
+  orders: Order[];
+  offers: Offer[];
+  analytics: AdminAnalytics | null;
+  users: PublicUser[];
+  auditLogs: AuditLogEntry[];
+}
+
 export const api = {
+  getBootstrap: () => request<BootstrapPayload>('/bootstrap'),
+
   getDemoAccounts: () => request<{ accounts: DemoAccountSummary[] }>('/auth/demo-accounts'),
 
   login: (identifier: string, password: string) =>
-    request<{ token: string; user: PublicUser }>('/auth/login', {
+    request<{ token: string; user: PublicUser; bootstrap?: BootstrapPayload }>('/auth/login', {
       method: 'POST',
       body: JSON.stringify({ identifier, password }),
     }),
@@ -100,7 +118,7 @@ export const api = {
     district: string;
     preferredLang: 'hi' | 'en';
   }) =>
-    request<{ token: string; user: PublicUser }>('/auth/register', {
+    request<{ token: string; user: PublicUser; bootstrap?: BootstrapPayload }>('/auth/register', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

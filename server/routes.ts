@@ -247,15 +247,50 @@ export function createApiApp(options?: { dbPath?: string; uploadsDir?: string })
     const payload = verifySessionToken(token);
     if (!payload) return;
 
-    const sessionRow = db
+    let sessionRow = db
       .prepare('SELECT id, user_id, expires_at, revoked FROM sessions WHERE id = ?')
       .get(payload.sid) as { id: string; user_id: string; expires_at: number; revoked: number } | undefined;
 
-    if (!sessionRow || sessionRow.revoked === 1 || Date.now() > sessionRow.expires_at) return;
+    let userRow = db
+      .prepare('SELECT * FROM users WHERE id = ?')
+      .get(sessionRow ? sessionRow.user_id : payload.uid) as Record<string, unknown> | undefined;
 
-    const userRow = db.prepare('SELECT * FROM users WHERE id = ?').get(sessionRow.user_id) as
-      | Record<string, unknown>
-      | undefined;
+    // On Vercel serverless, ephemeral /tmp/settu.db instances don't share rows across containers.
+    // When SESSION_SECRET validates the HMAC signature, safely hydrate missing user/session rows.
+    if (process.env.VERCEL && !sessionRow) {
+      if (!userRow && payload.userSnapshot) {
+        const snap = payload.userSnapshot;
+        const nowIso = new Date().toISOString();
+        db.prepare(`
+          INSERT OR IGNORE INTO users (id, name, phone, email, password_hash, role, kyc_status, kyc_note, village, district, preferred_lang, rating, rating_count, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, 'Serverless session user', ?, ?, ?, 5.0, 0, ?)
+        `).run(
+          payload.uid,
+          snap.name,
+          snap.phone,
+          snap.email.toLowerCase(),
+          hashPassword(crypto.randomUUID()),
+          payload.role,
+          snap.kycStatus,
+          snap.village,
+          snap.district,
+          snap.preferredLang,
+          nowIso,
+        );
+        userRow = db.prepare('SELECT * FROM users WHERE id = ?').get(payload.uid) as Record<string, unknown> | undefined;
+      }
+
+      if (userRow) {
+        db.prepare(
+          'INSERT OR IGNORE INTO sessions (id, user_id, expires_at, revoked, created_at) VALUES (?, ?, ?, 0, ?)',
+        ).run(payload.sid, payload.uid, payload.exp, new Date().toISOString());
+        sessionRow = db
+          .prepare('SELECT id, user_id, expires_at, revoked FROM sessions WHERE id = ?')
+          .get(payload.sid) as { id: string; user_id: string; expires_at: number; revoked: number } | undefined;
+      }
+    }
+
+    if (!sessionRow || sessionRow.revoked === 1 || Date.now() > sessionRow.expires_at) return;
     if (!userRow) return;
 
     req.authUser = mapUserRow(userRow);
@@ -308,6 +343,261 @@ export function createApiApp(options?: { dbPath?: string; uploadsDir?: string })
     );
   }
 
+  function queryDemoAccounts() {
+    const rows = db
+      .prepare('SELECT id, name, phone, email, role, kyc_status, village, district, preferred_lang FROM users ORDER BY created_at ASC')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      phone: String(r.phone),
+      email: String(r.email),
+      role: String(r.role),
+      kycStatus: String(r.kyc_status),
+      village: String(r.village),
+      district: String(r.district),
+      preferredLang: String(r.preferred_lang),
+    }));
+  }
+
+  function queryCatalogBundle() {
+    const cropsRows = db.prepare('SELECT * FROM crops_catalog ORDER BY name_en ASC').all() as Array<Record<string, unknown>>;
+    const checklistsRows = db.prepare('SELECT * FROM grading_checklists ORDER BY crop_name_en ASC').all() as Array<Record<string, unknown>>;
+
+    const crops: CropCatalogItem[] = cropsRows.map((c) => ({
+      id: String(c.id),
+      nameEn: String(c.name_en),
+      nameHi: String(c.name_hi),
+      category: c.category as CropCatalogItem['category'],
+      defaultUnit: c.default_unit as CropCatalogItem['defaultUnit'],
+      sampleMandiRefPriceInrPerKg: Number(c.sample_mandi_ref_price),
+      samplePriceSource: String(c.sample_price_source),
+      samplePriceDate: String(c.sample_price_date),
+      active: Boolean(c.active),
+    }));
+
+    const checklists: GradingChecklist[] = checklistsRows.map((ch) => ({
+      id: String(ch.id),
+      cropId: String(ch.crop_id),
+      cropNameEn: String(ch.crop_name_en),
+      criteria: JSON.parse(String(ch.criteria_json)),
+      maxMoisturePercent: Number(ch.max_moisture_percent),
+      maxDefectPercent: Number(ch.max_defect_percent),
+    }));
+
+    return { crops, checklists, config: getConfig() };
+  }
+
+  function queryListings(authUser?: PublicUser | null, scope?: string): Listing[] {
+    const rows = db.prepare(`
+      SELECT l.*, u.name AS farmer_name, u.kyc_status AS farmer_kyc, u.rating AS farmer_rating,
+        c.name_en AS crop_name_en, c.name_hi AS crop_name_hi, c.category AS crop_category
+      FROM listings l
+      JOIN users u ON u.id = l.farmer_id
+      JOIN crops_catalog c ON c.id = l.crop_id
+      ORDER BY l.created_at DESC
+    `).all() as Array<Record<string, unknown>>;
+
+    let listings: Listing[] = rows.map((r) => ({
+      id: String(r.id),
+      farmerId: String(r.farmer_id),
+      farmerName: String(r.farmer_name),
+      farmerVerified: r.farmer_kyc === 'verified',
+      farmerRating: Number(r.farmer_rating ?? 5),
+      cropId: String(r.crop_id),
+      cropNameEn: String(r.crop_name_en),
+      cropNameHi: String(r.crop_name_hi),
+      category: r.crop_category as Listing['category'],
+      quantityKg: Number(r.quantity_kg),
+      availableKg: Number(r.available_kg),
+      unit: r.unit as Listing['unit'],
+      pricePerKgInr: Number(r.price_per_kg_inr),
+      grade: r.grade as ProduceGrade,
+      village: String(r.village),
+      district: String(r.district),
+      harvestDate: String(r.harvest_date),
+      photoUrl: String(r.photo_url),
+      description: String(r.description),
+      aiDemoGrading: JSON.parse(String(r.ai_demo_grading_json)),
+      status: r.status as Listing['status'],
+      moderationNote: String(r.moderation_note ?? ''),
+      createdAt: String(r.created_at),
+    }));
+
+    if (scope === 'mine' && authUser?.role === 'farmer') {
+      listings = listings.filter((l) => l.farmerId === authUser.id);
+    } else if (scope === 'admin' && authUser?.role === 'admin') {
+      // Admin sees all listings across moderation states
+    } else {
+      listings = listings.filter((l) => l.status === 'active' && l.availableKg > 0);
+    }
+
+    return listings;
+  }
+
+  function queryOffers(user: PublicUser): Offer[] {
+    const sql = `
+      SELECT o.*, c.name_en AS crop_name_en, f.name AS farmer_name, b.name AS buyer_name
+      FROM offers o
+      JOIN listings l ON l.id = o.listing_id
+      JOIN crops_catalog c ON c.id = l.crop_id
+      JOIN users f ON f.id = o.farmer_id
+      JOIN users b ON b.id = o.buyer_id
+    `;
+    let rows: Array<Record<string, unknown>>;
+    if (user.role === 'buyer') {
+      rows = db.prepare(`${sql} WHERE o.buyer_id = ? ORDER BY o.updated_at DESC`).all(user.id) as Array<Record<string, unknown>>;
+    } else if (user.role === 'farmer') {
+      rows = db.prepare(`${sql} WHERE o.farmer_id = ? ORDER BY o.updated_at DESC`).all(user.id) as Array<Record<string, unknown>>;
+    } else if (user.role === 'admin') {
+      rows = db.prepare(`${sql} ORDER BY o.updated_at DESC`).all() as Array<Record<string, unknown>>;
+    } else {
+      rows = [];
+    }
+
+    return rows.map((r) => ({
+      id: String(r.id),
+      listingId: String(r.listing_id),
+      cropNameEn: String(r.crop_name_en),
+      farmerId: String(r.farmer_id),
+      farmerName: String(r.farmer_name),
+      buyerId: String(r.buyer_id),
+      buyerName: String(r.buyer_name),
+      quantityKg: Number(r.quantity_kg),
+      offeredPricePerKgInr: Number(r.offered_price_per_kg_inr),
+      counterPricePerKgInr: r.counter_price_per_kg_inr !== null ? Number(r.counter_price_per_kg_inr) : null,
+      status: r.status as Offer['status'],
+      note: String(r.note ?? ''),
+      updatedAt: String(r.updated_at),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  function queryOrders(user: PublicUser): Order[] {
+    let rows: Array<{ id: string }>;
+    if (user.role === 'admin') {
+      rows = db.prepare('SELECT id FROM orders ORDER BY updated_at DESC').all() as Array<{ id: string }>;
+    } else if (user.role === 'farmer') {
+      rows = db.prepare('SELECT id FROM orders WHERE farmer_id = ? ORDER BY updated_at DESC').all(user.id) as Array<{ id: string }>;
+    } else if (user.role === 'buyer') {
+      rows = db.prepare('SELECT id FROM orders WHERE buyer_id = ? ORDER BY updated_at DESC').all(user.id) as Array<{ id: string }>;
+    } else if (user.role === 'field_agent') {
+      rows = db
+        .prepare("SELECT id FROM orders WHERE status IN ('CONFIRMED_BY_FARMER', 'WEIGHT_MISMATCH', 'AGENT_VERIFIED') OR field_agent_id = ? ORDER BY updated_at DESC")
+        .all(user.id) as Array<{ id: string }>;
+    } else {
+      rows = db
+        .prepare("SELECT id FROM orders WHERE driver_id = ? OR status = 'PICKUP_ASSIGNED' ORDER BY updated_at DESC")
+        .all(user.id) as Array<{ id: string }>;
+    }
+    return rows.map((r) => getOrderById(r.id)).filter((o): o is Order => o !== null);
+  }
+
+  function queryAdminAnalytics(): AdminAnalytics {
+    const userTotals = db.prepare("SELECT COUNT(*) AS total, SUM(CASE WHEN kyc_status = 'verified' THEN 1 ELSE 0 END) AS verified FROM users").get() as {
+      total: number;
+      verified: number;
+    };
+    const listingTotals = db.prepare("SELECT SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active, SUM(CASE WHEN status = 'pending_review' THEN 1 ELSE 0 END) AS pending FROM listings").get() as {
+      active: number;
+      pending: number;
+    };
+    const orders = db.prepare('SELECT status, payout_status, pricing_json FROM orders').all() as Array<{
+      status: OrderStatus;
+      payout_status: string;
+      pricing_json: string;
+    }>;
+
+    const stateCounts = new Map<OrderStatus, number>();
+    let gmv = 0;
+    let fees = 0;
+    let farmerPayouts = 0;
+
+    for (const o of orders) {
+      stateCounts.set(o.status, (stateCounts.get(o.status) ?? 0) + 1);
+      const pricing = JSON.parse(o.pricing_json);
+      if (o.status !== 'CANCELLED_BY_BUYER' && o.status !== 'FARMER_REJECTED' && o.status !== 'DISPUTE_RESOLVED_REFUNDED') {
+        gmv += Number(pricing.totalBuyerPayableInr ?? 0);
+        fees += Number(pricing.buyerPlatformFeeInr ?? 0) + Number(pricing.farmerCommissionInr ?? 0);
+      }
+      if (o.payout_status === 'SCHEDULED_24H' || o.payout_status === 'RELEASED_DEMO') {
+        farmerPayouts += Number(pricing.farmerNetPayoutInr ?? 0);
+      }
+    }
+
+    const disputeRow = db.prepare("SELECT COUNT(*) AS open_count FROM disputes WHERE status = 'open'").get() as { open_count: number };
+
+    return {
+      totalUsers: Number(userTotals.total ?? 0),
+      verifiedUsers: Number(userTotals.verified ?? 0),
+      activeListings: Number(listingTotals.active ?? 0),
+      pendingListings: Number(listingTotals.pending ?? 0),
+      totalOrders: orders.length,
+      openDisputes: Number(disputeRow.open_count ?? 0),
+      grossMerchandiseValueInr: Math.round(gmv * 100) / 100,
+      totalPlatformFeesInr: Math.round(fees * 100) / 100,
+      totalFarmerPayoutScheduledOrReleasedInr: Math.round(farmerPayouts * 100) / 100,
+      ordersByState: Array.from(stateCounts.entries()).map(([status, count]) => ({ status, count })),
+    };
+  }
+
+  function queryAdminUsers(): PublicUser[] {
+    const rows = db.prepare('SELECT * FROM users ORDER BY created_at DESC').all() as Array<Record<string, unknown>>;
+    return rows.map(mapUserRow);
+  }
+
+  function queryAuditLogs(): AuditLogEntry[] {
+    const rows = db.prepare('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 100').all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      actorId: String(r.actor_id),
+      actorName: String(r.actor_name),
+      actorRole: r.actor_role as UserRole,
+      action: String(r.action),
+      entityType: String(r.entity_type),
+      entityId: String(r.entity_id),
+      summary: String(r.summary),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  function buildBootstrapPayload(authUser: PublicUser | null, sessionExpired = false) {
+    const catalog = queryCatalogBundle();
+    const listingScope =
+      authUser?.role === 'admin' ? 'admin' : authUser?.role === 'farmer' ? 'mine' : undefined;
+    return {
+      authenticated: Boolean(authUser),
+      sessionExpired,
+      user: authUser,
+      ...catalog,
+      demoAccounts: queryDemoAccounts(),
+      listings: queryListings(authUser, listingScope),
+      orders: authUser ? queryOrders(authUser) : [],
+      offers: authUser ? queryOffers(authUser) : [],
+      analytics: authUser?.role === 'admin' ? queryAdminAnalytics() : null,
+      users: authUser?.role === 'admin' ? queryAdminUsers() : [],
+      auditLogs: authUser?.role === 'admin' ? queryAuditLogs() : [],
+    };
+  }
+
+  function issueTokenForUser(sessionId: string, user: PublicUser, exp: number): string {
+    return signSessionToken({
+      sid: sessionId,
+      uid: user.id,
+      role: user.role,
+      exp,
+      userSnapshot: {
+        name: user.name,
+        phone: user.phone,
+        email: user.email,
+        kycStatus: user.kycStatus,
+        village: user.village,
+        district: user.district,
+        preferredLang: user.preferredLang,
+      },
+    });
+  }
+
   const api = express.Router();
   api.use(requireCsrfHeader);
 
@@ -315,23 +605,15 @@ export function createApiApp(options?: { dbPath?: string; uploadsDir?: string })
     res.json({ status: 'ok', service: 'settu-marketplace-api' });
   });
 
+  api.get('/bootstrap', (req: AuthenticatedRequest, res) => {
+    const hadBearer = Boolean(req.get('authorization')?.startsWith('Bearer '));
+    resolveOptionalAuth(req);
+    const sessionExpired = hadBearer && !req.authUser;
+    res.json(buildBootstrapPayload(req.authUser ?? null, sessionExpired));
+  });
+
   api.get('/auth/demo-accounts', (_req, res) => {
-    const rows = db
-      .prepare('SELECT id, name, phone, email, role, kyc_status, village, district, preferred_lang FROM users ORDER BY created_at ASC')
-      .all() as Array<Record<string, unknown>>;
-    res.json({
-      accounts: rows.map((r) => ({
-        id: String(r.id),
-        name: String(r.name),
-        phone: String(r.phone),
-        email: String(r.email),
-        role: String(r.role),
-        kycStatus: String(r.kyc_status),
-        village: String(r.village),
-        district: String(r.district),
-        preferredLang: String(r.preferred_lang),
-      })),
-    });
+    res.json({ accounts: queryDemoAccounts() });
   });
 
   api.post('/auth/register', authRateLimiter, (req, res) => {
@@ -381,10 +663,10 @@ export function createApiApp(options?: { dbPath?: string; uploadsDir?: string })
 
     const userRow = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as Record<string, unknown>;
     const user = mapUserRow(userRow);
-    const token = signSessionToken({ sid: sessionId, uid: user.id, role: user.role, exp });
+    const token = issueTokenForUser(sessionId, user, exp);
     recordAudit(user, 'USER_REGISTERED', 'user', user.id, `Registered ${user.role} account (${user.district})`);
 
-    res.status(201).json({ token, user });
+    res.status(201).json({ token, user, bootstrap: buildBootstrapPayload(user) });
   });
 
   api.post('/auth/login', authRateLimiter, (req, res) => {
@@ -414,8 +696,8 @@ export function createApiApp(options?: { dbPath?: string; uploadsDir?: string })
       new Date().toISOString(),
     );
 
-    const token = signSessionToken({ sid: sessionId, uid: user.id, role: user.role, exp });
-    res.json({ token, user });
+    const token = issueTokenForUser(sessionId, user, exp);
+    res.json({ token, user, bootstrap: buildBootstrapPayload(user) });
   });
 
   api.get('/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -491,31 +773,7 @@ export function createApiApp(options?: { dbPath?: string; uploadsDir?: string })
   });
 
   api.get('/catalog', (_req, res) => {
-    const cropsRows = db.prepare('SELECT * FROM crops_catalog ORDER BY name_en ASC').all() as Array<Record<string, unknown>>;
-    const checklistsRows = db.prepare('SELECT * FROM grading_checklists ORDER BY crop_name_en ASC').all() as Array<Record<string, unknown>>;
-
-    const crops: CropCatalogItem[] = cropsRows.map((c) => ({
-      id: String(c.id),
-      nameEn: String(c.name_en),
-      nameHi: String(c.name_hi),
-      category: c.category as CropCatalogItem['category'],
-      defaultUnit: c.default_unit as CropCatalogItem['defaultUnit'],
-      sampleMandiRefPriceInrPerKg: Number(c.sample_mandi_ref_price),
-      samplePriceSource: String(c.sample_price_source),
-      samplePriceDate: String(c.sample_price_date),
-      active: Boolean(c.active),
-    }));
-
-    const checklists: GradingChecklist[] = checklistsRows.map((ch) => ({
-      id: String(ch.id),
-      cropId: String(ch.crop_id),
-      cropNameEn: String(ch.crop_name_en),
-      criteria: JSON.parse(String(ch.criteria_json)),
-      maxMoisturePercent: Number(ch.max_moisture_percent),
-      maxDefectPercent: Number(ch.max_defect_percent),
-    }));
-
-    res.json({ crops, checklists, config: getConfig() });
+    res.json(queryCatalogBundle());
   });
 
   api.post('/ai-grade-demo', requireAuth, (req, res) => {
@@ -535,48 +793,7 @@ export function createApiApp(options?: { dbPath?: string; uploadsDir?: string })
     resolveOptionalAuth(req);
     const { cropId, district, grade, maxPrice, minQty, q, scope } = req.query;
 
-    const rows = db.prepare(`
-      SELECT l.*, u.name AS farmer_name, u.kyc_status AS farmer_kyc, u.rating AS farmer_rating,
-        c.name_en AS crop_name_en, c.name_hi AS crop_name_hi, c.category AS crop_category
-      FROM listings l
-      JOIN users u ON u.id = l.farmer_id
-      JOIN crops_catalog c ON c.id = l.crop_id
-      ORDER BY l.created_at DESC
-    `).all() as Array<Record<string, unknown>>;
-
-    let listings: Listing[] = rows.map((r) => ({
-      id: String(r.id),
-      farmerId: String(r.farmer_id),
-      farmerName: String(r.farmer_name),
-      farmerVerified: r.farmer_kyc === 'verified',
-      farmerRating: Number(r.farmer_rating ?? 5),
-      cropId: String(r.crop_id),
-      cropNameEn: String(r.crop_name_en),
-      cropNameHi: String(r.crop_name_hi),
-      category: r.crop_category as Listing['category'],
-      quantityKg: Number(r.quantity_kg),
-      availableKg: Number(r.available_kg),
-      unit: r.unit as Listing['unit'],
-      pricePerKgInr: Number(r.price_per_kg_inr),
-      grade: r.grade as ProduceGrade,
-      village: String(r.village),
-      district: String(r.district),
-      harvestDate: String(r.harvest_date),
-      photoUrl: String(r.photo_url),
-      description: String(r.description),
-      aiDemoGrading: JSON.parse(String(r.ai_demo_grading_json)),
-      status: r.status as Listing['status'],
-      moderationNote: String(r.moderation_note ?? ''),
-      createdAt: String(r.created_at),
-    }));
-
-    if (scope === 'mine' && req.authUser?.role === 'farmer') {
-      listings = listings.filter((l) => l.farmerId === req.authUser!.id);
-    } else if (scope === 'admin' && req.authUser?.role === 'admin') {
-      // Admin sees all listings across moderation states
-    } else {
-      listings = listings.filter((l) => l.status === 'active' && l.availableKg > 0);
-    }
+    let listings = queryListings(req.authUser, typeof scope === 'string' ? scope : undefined);
 
     if (typeof cropId === 'string' && cropId) {
       listings = listings.filter((l) => l.cropId === cropId);
@@ -723,43 +940,7 @@ export function createApiApp(options?: { dbPath?: string; uploadsDir?: string })
 
   // Offers & counter-offers
   api.get('/offers', requireAuth, (req: AuthenticatedRequest, res) => {
-    const user = req.authUser!;
-    let sql = `
-      SELECT o.*, c.name_en AS crop_name_en, f.name AS farmer_name, b.name AS buyer_name
-      FROM offers o
-      JOIN listings l ON l.id = o.listing_id
-      JOIN crops_catalog c ON c.id = l.crop_id
-      JOIN users f ON f.id = o.farmer_id
-      JOIN users b ON b.id = o.buyer_id
-    `;
-    let rows: Array<Record<string, unknown>>;
-    if (user.role === 'buyer') {
-      rows = db.prepare(`${sql} WHERE o.buyer_id = ? ORDER BY o.updated_at DESC`).all(user.id) as Array<Record<string, unknown>>;
-    } else if (user.role === 'farmer') {
-      rows = db.prepare(`${sql} WHERE o.farmer_id = ? ORDER BY o.updated_at DESC`).all(user.id) as Array<Record<string, unknown>>;
-    } else if (user.role === 'admin') {
-      rows = db.prepare(`${sql} ORDER BY o.updated_at DESC`).all() as Array<Record<string, unknown>>;
-    } else {
-      rows = [];
-    }
-
-    const offers: Offer[] = rows.map((r) => ({
-      id: String(r.id),
-      listingId: String(r.listing_id),
-      cropNameEn: String(r.crop_name_en),
-      farmerId: String(r.farmer_id),
-      farmerName: String(r.farmer_name),
-      buyerId: String(r.buyer_id),
-      buyerName: String(r.buyer_name),
-      quantityKg: Number(r.quantity_kg),
-      offeredPricePerKgInr: Number(r.offered_price_per_kg_inr),
-      counterPricePerKgInr: r.counter_price_per_kg_inr !== null ? Number(r.counter_price_per_kg_inr) : null,
-      status: r.status as Offer['status'],
-      note: String(r.note ?? ''),
-      updatedAt: String(r.updated_at),
-      createdAt: String(r.created_at),
-    }));
-    res.json({ offers });
+    res.json({ offers: queryOffers(req.authUser!) });
   });
 
   api.post('/offers', requireAuth, writeRateLimiter, (req: AuthenticatedRequest, res) => {
@@ -879,27 +1060,7 @@ export function createApiApp(options?: { dbPath?: string; uploadsDir?: string })
 
   // Orders & full connected lifecycle
   api.get('/orders', requireAuth, (req: AuthenticatedRequest, res) => {
-    const user = req.authUser!;
-    let rows: Array<{ id: string }>;
-
-    if (user.role === 'admin') {
-      rows = db.prepare('SELECT id FROM orders ORDER BY updated_at DESC').all() as Array<{ id: string }>;
-    } else if (user.role === 'farmer') {
-      rows = db.prepare('SELECT id FROM orders WHERE farmer_id = ? ORDER BY updated_at DESC').all(user.id) as Array<{ id: string }>;
-    } else if (user.role === 'buyer') {
-      rows = db.prepare('SELECT id FROM orders WHERE buyer_id = ? ORDER BY updated_at DESC').all(user.id) as Array<{ id: string }>;
-    } else if (user.role === 'field_agent') {
-      rows = db
-        .prepare("SELECT id FROM orders WHERE status IN ('CONFIRMED_BY_FARMER', 'WEIGHT_MISMATCH', 'AGENT_VERIFIED') OR field_agent_id = ? ORDER BY updated_at DESC")
-        .all(user.id) as Array<{ id: string }>;
-    } else {
-      rows = db
-        .prepare("SELECT id FROM orders WHERE driver_id = ? OR status = 'PICKUP_ASSIGNED' ORDER BY updated_at DESC")
-        .all(user.id) as Array<{ id: string }>;
-    }
-
-    const orders = rows.map((r) => getOrderById(r.id)).filter((o): o is Order => o !== null);
-    res.json({ orders });
+    res.json({ orders: queryOrders(req.authUser!) });
   });
 
   api.get('/orders/:id', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -1554,58 +1715,11 @@ export function createApiApp(options?: { dbPath?: string; uploadsDir?: string })
 
   // Admin & Operations Console endpoints
   api.get('/admin/analytics', requireAuth, requireRoles(['admin']), (_req, res) => {
-    const userTotals = db.prepare('SELECT COUNT(*) AS total, SUM(CASE WHEN kyc_status = \'verified\' THEN 1 ELSE 0 END) AS verified FROM users').get() as {
-      total: number;
-      verified: number;
-    };
-    const listingTotals = db.prepare("SELECT SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active, SUM(CASE WHEN status = 'pending_review' THEN 1 ELSE 0 END) AS pending FROM listings").get() as {
-      active: number;
-      pending: number;
-    };
-    const orders = db.prepare('SELECT status, payout_status, pricing_json FROM orders').all() as Array<{
-      status: OrderStatus;
-      payout_status: string;
-      pricing_json: string;
-    }>;
-
-    const stateCounts = new Map<OrderStatus, number>();
-    let gmv = 0;
-    let fees = 0;
-    let farmerPayouts = 0;
-
-    for (const o of orders) {
-      stateCounts.set(o.status, (stateCounts.get(o.status) ?? 0) + 1);
-      const pricing = JSON.parse(o.pricing_json);
-      if (o.status !== 'CANCELLED_BY_BUYER' && o.status !== 'FARMER_REJECTED' && o.status !== 'DISPUTE_RESOLVED_REFUNDED') {
-        gmv += Number(pricing.totalBuyerPayableInr ?? 0);
-        fees += Number(pricing.buyerPlatformFeeInr ?? 0) + Number(pricing.farmerCommissionInr ?? 0);
-      }
-      if (o.payout_status === 'SCHEDULED_24H' || o.payout_status === 'RELEASED_DEMO') {
-        farmerPayouts += Number(pricing.farmerNetPayoutInr ?? 0);
-      }
-    }
-
-    const disputeRow = db.prepare("SELECT COUNT(*) AS open_count FROM disputes WHERE status = 'open'").get() as { open_count: number };
-
-    const analytics: AdminAnalytics = {
-      totalUsers: Number(userTotals.total ?? 0),
-      verifiedUsers: Number(userTotals.verified ?? 0),
-      activeListings: Number(listingTotals.active ?? 0),
-      pendingListings: Number(listingTotals.pending ?? 0),
-      totalOrders: orders.length,
-      openDisputes: Number(disputeRow.open_count ?? 0),
-      grossMerchandiseValueInr: Math.round(gmv * 100) / 100,
-      totalPlatformFeesInr: Math.round(fees * 100) / 100,
-      totalFarmerPayoutScheduledOrReleasedInr: Math.round(farmerPayouts * 100) / 100,
-      ordersByState: Array.from(stateCounts.entries()).map(([status, count]) => ({ status, count })),
-    };
-
-    res.json({ analytics });
+    res.json({ analytics: queryAdminAnalytics() });
   });
 
   api.get('/admin/users', requireAuth, requireRoles(['admin']), (_req, res) => {
-    const rows = db.prepare('SELECT * FROM users ORDER BY created_at DESC').all() as Array<Record<string, unknown>>;
-    res.json({ users: rows.map(mapUserRow) });
+    res.json({ users: queryAdminUsers() });
   });
 
   api.patch('/admin/users/:id/kyc', requireAuth, requireRoles(['admin']), (req: AuthenticatedRequest, res) => {
@@ -1673,19 +1787,7 @@ export function createApiApp(options?: { dbPath?: string; uploadsDir?: string })
   });
 
   api.get('/admin/audit-logs', requireAuth, requireRoles(['admin']), (_req, res) => {
-    const rows = db.prepare('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 100').all() as Array<Record<string, unknown>>;
-    const logs: AuditLogEntry[] = rows.map((r) => ({
-      id: String(r.id),
-      actorId: String(r.actor_id),
-      actorName: String(r.actor_name),
-      actorRole: r.actor_role as UserRole,
-      action: String(r.action),
-      entityType: String(r.entity_type),
-      entityId: String(r.entity_id),
-      summary: String(r.summary),
-      createdAt: String(r.created_at),
-    }));
-    res.json({ logs });
+    res.json({ logs: queryAuditLogs() });
   });
 
   api.get('/admin/export-csv', requireAuth, requireRoles(['admin']), (_req, res) => {

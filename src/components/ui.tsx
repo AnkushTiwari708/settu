@@ -10,7 +10,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { Order, OrderStatus, PayoutStatus, PublicUser } from '../shared/types.ts';
-import { api, type DemoAccountSummary } from '../lib/api.ts';
+import { api, type BootstrapPayload, type DemoAccountSummary } from '../lib/api.ts';
 
 export function formatInr(amount: number): string {
   return `₹${amount.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
@@ -209,7 +209,7 @@ export function AuthModal({
   open: boolean;
   onClose: () => void;
   demoAccounts: DemoAccountSummary[];
-  onAuthenticated: (token: string, user: PublicUser) => void;
+  onAuthenticated: (token: string, user: PublicUser, bootstrap?: BootstrapPayload) => void;
 }) {
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [identifier, setIdentifier] = useState('vikram.buyer@settu.demo');
@@ -233,7 +233,7 @@ export function AuthModal({
     setLoading(true);
     try {
       const res = await api.login(identifier, password);
-      onAuthenticated(res.token, res.user);
+      onAuthenticated(res.token, res.user, res.bootstrap);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to sign in');
@@ -257,7 +257,7 @@ export function AuthModal({
         district: regDistrict,
         preferredLang: regLang,
       });
-      onAuthenticated(res.token, res.user);
+      onAuthenticated(res.token, res.user, res.bootstrap);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Registration failed');
@@ -271,7 +271,7 @@ export function AuthModal({
     setLoading(true);
     try {
       const res = await api.login(account.email, 'SettuDemo@2026');
-      onAuthenticated(res.token, res.user);
+      onAuthenticated(res.token, res.user, res.bootstrap);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Demo sign-in failed');

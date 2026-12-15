@@ -12,7 +12,7 @@ import type {
   PublicUser,
 } from './shared/types.ts';
 import { DEFAULT_PLATFORM_CONFIG } from './shared/workflow.ts';
-import { api, setAuthToken, type DemoAccountSummary } from './lib/api.ts';
+import { api, setAuthToken, type BootstrapPayload, type DemoAccountSummary } from './lib/api.ts';
 import { AuthModal } from './components/ui.tsx';
 import { FarmerWorkspace } from './components/FarmerWorkspace.tsx';
 import { BuyerWorkspace } from './components/BuyerWorkspace.tsx';
@@ -71,71 +71,57 @@ export default function App() {
     });
   }, []);
 
-  const refreshData = useCallback(async (activeUser?: PublicUser | null) => {
-    const currentUser = activeUser !== undefined ? activeUser : userRef.current;
+  const applyBootstrap = useCallback((data: BootstrapPayload) => {
+    setCrops(data.crops);
+    setChecklists(data.checklists);
+    setConfig(data.config);
+    setDemoAccounts(data.demoAccounts);
+    setListings(data.listings);
+    setOrders(data.orders);
+    setOffers(data.offers);
+    setAnalytics(data.analytics);
+    setAdminUsers(data.users);
+    setAuditLogs(data.auditLogs);
+
+    if (data.sessionExpired && userRef.current) {
+      setAuthToken(null);
+      userRef.current = null;
+      setUser(null);
+      setToast({ message: 'Session expired on server — please sign in again.', tone: 'error' });
+    }
+  }, []);
+
+  const refreshData = useCallback(async () => {
     setLoadError(null);
     try {
-      const [catRes, demoRes] = await Promise.all([api.getCatalog(), api.getDemoAccounts()]);
-      setCrops(catRes.crops);
-      setChecklists(catRes.checklists);
-      setConfig(catRes.config);
-      setDemoAccounts(demoRes.accounts);
-
-      const listingScope =
-        currentUser?.role === 'admin'
-          ? { scope: 'admin' }
-          : currentUser?.role === 'farmer'
-            ? { scope: 'mine' }
-            : undefined;
-      const listRes = await api.getListings(listingScope);
-      setListings(listRes.listings);
-
-      if (currentUser) {
-        const [ordersRes, offersRes] = await Promise.all([api.getOrders(), api.getOffers()]);
-        setOrders(ordersRes.orders);
-        setOffers(offersRes.offers);
-
-        if (currentUser.role === 'admin') {
-          const [anRes, uRes, audRes] = await Promise.all([
-            api.getAdminAnalytics(),
-            api.getAdminUsers(),
-            api.getAuditLogs(),
-          ]);
-          setAnalytics(anRes.analytics);
-          setAdminUsers(uRes.users);
-          setAuditLogs(audRes.logs);
-        } else {
-          setAnalytics(null);
-          setAdminUsers([]);
-          setAuditLogs([]);
-        }
-      } else {
-        setOrders([]);
-        setOffers([]);
-        setAnalytics(null);
-        setAdminUsers([]);
-        setAuditLogs([]);
-      }
+      const data = await api.getBootstrap();
+      applyBootstrap(data);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Could not load marketplace data.');
     } finally {
       setLoading(false);
     }
-  }, [user]);
+  }, [applyBootstrap]);
 
   useEffect(() => {
-    void refreshData(null);
+    void refreshData();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  async function handleAuthenticated(token: string, authedUser: PublicUser) {
+  async function handleAuthenticated(token: string, authedUser: PublicUser, bootstrap?: BootstrapPayload) {
     setAuthToken(token);
     userRef.current = authedUser;
     setUser(authedUser);
     if (authedUser.role === 'farmer') setWorkspace('farmer');
     else if (authedUser.role === 'buyer') setWorkspace('buyer');
     else setWorkspace('ops');
-    await refreshData(authedUser);
+    if (bootstrap) {
+      setLoadError(null);
+      applyBootstrap(bootstrap);
+      setLoading(false);
+    } else {
+      await refreshData();
+    }
     notify(`Signed in as ${authedUser.name} (${authedUser.role.replace('_', ' ')})`, 'success');
   }
 
@@ -148,7 +134,7 @@ export default function App() {
     setAuthToken(null);
     userRef.current = null;
     setUser(null);
-    await refreshData(null);
+    await refreshData();
     notify('Signed out.', 'success');
   }
 

@@ -35,6 +35,15 @@ export interface SessionTokenPayload {
   uid: string;
   role: UserRole;
   exp: number;
+  userSnapshot?: {
+    name: string;
+    phone: string;
+    email: string;
+    kycStatus: 'pending' | 'verified' | 'rejected';
+    village: string;
+    district: string;
+    preferredLang: 'hi' | 'en';
+  };
 }
 
 export function signSessionToken(payload: SessionTokenPayload): string {
